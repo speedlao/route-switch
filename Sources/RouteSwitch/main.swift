@@ -315,16 +315,28 @@ enum RouteExec {
         return e.contains("file exists") || e.contains("no such process") || e.contains("not in table")
     }
 
-    static func viaSudo(entries: [RouteEntry], deleting: Bool) -> (ok: Bool, needsPassword: Bool, stderr: String) {
+    private static func isPasswordError(_ err: String) -> Bool {
+        err.localizedCaseInsensitiveContains("password")
+            || err.localizedCaseInsensitiveContains("a terminal is required")
+    }
+
+    private static func trimmed(_ r: ShellResult) -> String {
+        r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func sudoRoute(_ args: [String]) -> ShellResult {
+        runCommand("/usr/bin/sudo", ["-n", "--", RouteEntry.routePath] + args)
+    }
+
+    /// 删除：逐条尽力执行（幂等错误容忍），不做回滚
+    static func deleteViaSudo(entries: [RouteEntry]) -> (ok: Bool, needsPassword: Bool, stderr: String) {
         var needsPassword = false
         var errors: [String] = []
         for entry in entries {
-            let r = runCommand("/usr/bin/sudo",
-                               ["-n", "--", RouteEntry.routePath] + (deleting ? entry.deleteArgs : entry.addArgs))
+            let r = sudoRoute(entry.deleteArgs)
             guard !r.succeeded else { continue }
-            let err = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if err.localizedCaseInsensitiveContains("password")
-                || err.localizedCaseInsensitiveContains("a terminal is required") {
+            let err = trimmed(r)
+            if isPasswordError(err) {
                 needsPassword = true
             } else if !isBenignRouteError(err) {
                 errors.append("\(entry.title): \(err)")
@@ -333,22 +345,119 @@ enum RouteExec {
         return (errors.isEmpty && !needsPassword, needsPassword, errors.joined(separator: "\n"))
     }
 
+    /// 添加（事务式）：逐条执行，任一条真实失败即中止并撤销本次操作中已加成功的条目。
+    /// 注意 `route add` 的成败信号在 stderr 而非退出码：对已存在路由它也返回 0，
+    /// 只在 stderr 打 "File exists"（成功时的 "add net ..." banner 走 stdout）。判定：
+    /// - stderr 为空且 exit 0 → 本次真实新增：记入 added（失败时会被撤销）
+    /// - stderr 为幂等错误（File exists 等）→ 已存在：不记入、不回滚，继续下一条
+    /// - 其余 → 真实失败：中止，回滚 added
+    static func addViaSudo(entries: [RouteEntry]) -> (ok: Bool, needsPassword: Bool, added: [RouteEntry], stderr: String) {
+        var added: [RouteEntry] = []
+        var needsPassword = false
+        var errors: [String] = []
+        for entry in entries {
+            let r = sudoRoute(entry.addArgs)
+            let err = trimmed(r)
+            if isPasswordError(err) {
+                needsPassword = true   // 本条未执行，停止 sudo 路径，交给回退（先回滚已加项）
+                break
+            }
+            if err.isEmpty {
+                if r.succeeded {
+                    added.append(entry)   // 真实新增
+                    continue
+                }
+                errors.append("\(entry.title): route 异常退出 (exit \(r.exit))，无错误输出")
+                break
+            }
+            if isBenignRouteError(err) {
+                continue   // 幂等错误（如 File exists）→ 视为已存在，不记入、不回滚，继续
+            }
+            errors.append("\(entry.title): \(err)")   // 真实失败，中止并回滚
+            break
+        }
+
+        let failed = !errors.isEmpty || needsPassword
+        var stderr = errors.joined(separator: "\n")
+        if failed && !added.isEmpty {
+            // 无论失败原因（真实错误或需要密码），本次已加成功的条目一律回退
+            let rollbackErr = rollback(added)
+            if !rollbackErr.isEmpty {
+                stderr = stderr.isEmpty ? rollbackErr : "\(stderr)\n\(rollbackErr)"
+            }
+        }
+        return (errors.isEmpty && !needsPassword, needsPassword, added, stderr)
+    }
+
+    /// 尽力撤销本次已加的条目（逆序删除）；幂等删除错误容忍，其余错误汇总返回
+    private static func rollback(_ added: [RouteEntry]) -> String {
+        var errs: [String] = []
+        for entry in added.reversed() {
+            let r = sudoRoute(entry.deleteArgs)
+            guard !r.succeeded else { continue }
+            let err = trimmed(r)
+            if !isBenignRouteError(err) {
+                errs.append("回滚失败 \(entry.title): \(err)")
+            }
+        }
+        return errs.joined(separator: "\n")
+    }
+
+    /// 生成 osascript 兜底用的事务式添加脚本（一次授权完成 添加+失败回滚）。
+    /// 与 addViaSudo 同一套 stderr 内容判定（成功 banner 走 stdout，故 2>&1 >/dev/null 只收 stderr）：
+    /// - stderr 为空 → 本次真实新增：置位（失败时才会被撤销）
+    /// - 含 file exists 等幂等字样 → 已存在：不置位、不回滚、继续（即使退出码为 0）
+    /// - 其余 → 真实失败：撤销本次此前已加项，stderr 报错并退出 1
+    /// dest/gateway 已通过 IPv4/CIDR 校验，可安全内插进 shell。
+    static func transactionalAddScript(entries: [RouteEntry]) -> String {
+        var parts: [String] = []
+        for (i, entry) in entries.enumerated() {
+            let flag = "RS_ADDED_\(i)"
+            let add = "\(RouteEntry.routePath) -n add -net \(entry.dest) \(entry.gateway)"
+            // 失败时先撤销本次此前已加成功的条目，再把错误打到 stderr 并以 1 退出
+            let rollback = (0..<i).map { j in
+                "[ \"$RS_ADDED_\(j)\" = 1 ] && \(RouteEntry.routePath) -n delete -net \(entries[j].dest) \(entries[j].gateway) >/dev/null 2>&1"
+            }.joined(separator: "; ")
+            let failBlock = "{ echo '\(entry.title) 添加失败' >&2; printf '%s\\n' \"$out\" >&2; "
+                + rollback + (i > 0 ? "; " : "") + "exit 1; }"
+            let branch = "if [ -z \"$out\" ]; then \(flag)=1; "
+                + "else case \"$(printf '%s' \"$out\" | tr 'A-Z' 'a-z')\" in "
+                + "*\"file exists\"*|*\"no such process\"*|*\"not in table\"*) ;; "
+                + "*) \(failBlock) ;; esac; fi"
+            parts.append("out=$( \(add) 2>&1 >/dev/null ); \(branch)")
+        }
+        let initFlags = entries.indices.map { "RS_ADDED_\($0)=0" }.joined(separator: "; ")
+        return parts.isEmpty ? "true" : initFlags + "; " + parts.joined(separator: "; ")
+    }
+
     static func run(entries: [RouteEntry], deleting: Bool) -> Outcome {
-        let sudo = viaSudo(entries: entries, deleting: deleting)
+        if deleting {
+            let sudo = deleteViaSudo(entries: entries)
+            if sudo.ok { return Outcome(error: nil, userCancelled: false) }
+            if sudo.needsPassword {
+                // 回退：osascript 授权框，一次授权执行全部删除（尽力而为，事后核验兜底）
+                let script = entries.map { "\($0.deleteCommand) || true" }
+                    .joined(separator: " && ")
+                return runFallback(script)
+            }
+            return Outcome(error: sudo.stderr.isEmpty ? "sudo 执行失败" : sudo.stderr, userCancelled: false)
+        }
+
+        let sudo = addViaSudo(entries: entries)
         if sudo.ok { return Outcome(error: nil, userCancelled: false) }
 
         if sudo.needsPassword {
-            // 回退：osascript 授权框，一次授权执行全部命令
-            let script = (deleting ? entries.map(\.deleteCommand) : entries.map(\.addCommand))
-                .map { "\($0) || true" }
-                .joined(separator: " && ")
-            let r = AdminShell.run(script)
-            if r.succeeded { return Outcome(error: nil, userCancelled: false) }
-            if AdminShell.isUserCancelled(r) { return Outcome(error: nil, userCancelled: true) }
-            return Outcome(error: r.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
-                           userCancelled: false)
+            // 回退：osascript 授权框，一次授权内完成事务式添加（失败自动撤销本次已加项）
+            return runFallback(transactionalAddScript(entries: entries))
         }
         return Outcome(error: sudo.stderr.isEmpty ? "sudo 执行失败" : sudo.stderr, userCancelled: false)
+    }
+
+    private static func runFallback(_ script: String) -> Outcome {
+        let r = AdminShell.run(script)
+        if r.succeeded { return Outcome(error: nil, userCancelled: false) }
+        if AdminShell.isUserCancelled(r) { return Outcome(error: nil, userCancelled: true) }
+        return Outcome(error: trimmed(r), userCancelled: false)
     }
 }
 
@@ -722,6 +831,14 @@ if let idx = arguments.firstIndex(of: "--check"), arguments.count >= idx + 3 {
     exit(0)
 }
 
+// `RouteSwitch --debug-add-script <组名>` —— 打印 osascript 兜底用的事务式添加脚本（调试）
+if let idx = arguments.firstIndex(of: "--debug-add-script"), arguments.count >= idx + 2 {
+    let group = RouteConfig.load().groups.first(where: { $0.name == arguments[idx + 1] })
+    guard let group = group else { cliFail("配置中不存在组 '\(arguments[idx + 1])'") }
+    print(RouteExec.transactionalAddScript(entries: group.routes))
+    exit(0)
+}
+
 if arguments.contains("--config-path") {
     print(RouteConfig.configURL().path)
     exit(0)
@@ -752,7 +869,6 @@ if let idx = arguments.firstIndex(of: "--autostart"), arguments.count >= idx + 2
     exit(0)
 }
 
-// `RouteSwitch --exec <组名> apply|remove` —— 走与菜单完全相同的提权执行链
 // `RouteSwitch --exec <组名> apply|remove|toggle` —— 走与菜单完全相同的提权执行链
 //   apply = 收敛到 on（补齐缺失）；remove = 收敛到 off（清退现存）；
 //   toggle = 与菜单点击完全一致的三态语义（见 planGroupAction）

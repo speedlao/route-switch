@@ -52,6 +52,10 @@ lab:
   补齐必败；清退是必然可执行的收敛方向，保证任何残留路由都有退出路径（不会卡死）。
   想恢复 on 态，清退后再点一次即可（两击：◐ → off → on）。
 - 执行后核验路由表，未生效/未删除干净时弹窗；授权框取消则静默返回。
+- **生效（添加）为事务式**：逐条添加，任何一条真实失败即中止，并**自动撤销本次操作中已
+  添加成功的路由**（整组回到干净 off 态后报错，不会留下"半生效"状态）。开始前就存在的
+  路由、以及幂等命中（`File exists`）的条目不属于本次操作，一律不会被撤销。删除操作保持
+  尽力而为（幂等），无需回滚。
 
 ## 权限说明
 
@@ -60,7 +64,12 @@ lab:
 1. 首选 `sudo -n -- /sbin/route ...`——若系统侧已配好 sudo NOPASSWD（由用户/管理员负责），
    全程无授权框；
 2. `sudo -n` 被拒（需要密码）时自动回退 `osascript ... with administrator privileges`，
-   弹一次系统授权框，功能不中断。
+   弹一次系统授权框，功能不中断；该路径下添加同样以**单段事务式 shell 脚本**执行
+   （脚本内置"任一条失败 → 撤销本次已加项"），一次授权即完成整个事务。
+
+实现细节：`route add` 对已存在路由也返回退出码 0（只在 stderr 打 `File exists`，成功 banner
+走 stdout），因此"本次新增 vs 已存在"以 **stderr 内容**判定而非退出码——这是回退只撤销
+本次操作、不误删既有路由的关键。
 
 检查路由表（netstat）始终为普通权限，不打扰。
 
@@ -123,6 +132,7 @@ build.sh                         # 构建 .app bundle
 .build/release/RouteSwitch --config-path                  # 打印配置文件路径
 .build/release/RouteSwitch --check 10.0.0.0/24 1.2.3.4    # 检查任意一条路由
 .build/release/RouteSwitch --exec <组名> apply|remove|toggle   # 走与菜单完全相同的提权执行链
+.build/release/RouteSwitch --debug-add-script <组名>        # 打印 osascript 兜底的事务式添加脚本（调试）
 .build/release/RouteSwitch --autostart-status             # 自启状态 ✓/✗
 .build/release/RouteSwitch --autostart on|off             # 切换自启
 ROUTE_SWITCH_CONFIG=~/configs/other.yaml <上述任意命令>   # 指定其它配置文件
