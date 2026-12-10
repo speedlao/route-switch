@@ -463,6 +463,24 @@ struct RouteTable {
     }
 }
 
+// MARK: - Group action plan
+
+/// 组级点击的三态语义（菜单与 CLI --exec toggle 共用）：
+/// - 全部存在        → 删除全部（正常 disable）
+/// - 部分存在（◐）   → 仅删除已存在的（逃生门：网络环境变化导致"补齐"必败时，
+///                     仍可把残留路由收敛回干净的 off 态）
+/// - 一条都不存在    → 添加全部（正常 enable）
+func planGroupAction(group: RouteConfig.Group, table: RouteTable) -> (deleting: Bool, targets: [RouteEntry]) {
+    let existing = group.routes.filter { table.contains($0) }
+    if existing.count == group.routes.count {
+        return (true, group.routes)
+    } else if !existing.isEmpty {
+        return (true, existing)
+    } else {
+        return (false, group.routes)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -528,11 +546,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let table = RouteTable.current()
 
         for group in groups {
-            let item = NSMenuItem(title: group.name, action: #selector(toggleGroup(_:)), keyEquivalent: "")
+            let existingCount = group.routes.filter { table.contains($0) }.count
+            let isOn = existingCount == group.routes.count
+            let isPartial = existingCount > 0 && !isOn
+            let item = NSMenuItem(title: isPartial ? "\(group.name)  ◐" : group.name,
+                                  action: #selector(toggleGroup(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = group.name
-            let allExist = group.routes.allSatisfy(table.contains)
-            item.state = allExist ? .on : .off
+            item.state = isOn ? .on : .off
             if !busy {
                 item.toolTip = groupTooltip(group, table: table)
             }
@@ -558,8 +579,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func groupTooltip(_ group: RouteConfig.Group, table: RouteTable) -> String {
-        group.routes.map { "\(table.contains($0) ? "✓" : "✗") \($0.title)" }
-            .joined(separator: "\n")
+        let lines = group.routes.map { "\(table.contains($0) ? "✓" : "✗") \($0.title)" }
+        let existing = group.routes.filter { table.contains($0) }.count
+        let hint: String
+        if existing == group.routes.count {
+            hint = "点击：删除全部 \(existing) 条"
+        } else if existing > 0 {
+            hint = "部分存在（\(existing)/\(group.routes.count)）——点击：清退已存在的 \(existing) 条"
+        } else {
+            hint = "点击：添加全部 \(group.routes.count) 条"
+        }
+        return (lines + ["", hint]).joined(separator: "\n")
     }
 
     private func applyBusyState() {
@@ -581,15 +611,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Actions
 
-    /// 点击组菜单项：整组全部存在 → 删除；否则 → 补齐缺失的路由
+    /// 点击组菜单项：三态语义见 planGroupAction（全有→删全部；部分→清退现存；全无→加全部）
     @objc private func toggleGroup(_ sender: NSMenuItem) {
         guard !busy else { return }
         guard let name = sender.representedObject as? String,
               let group = groups.first(where: { $0.name == name }) else { return }
 
         let table = RouteTable.current()
-        let deleting = group.routes.allSatisfy(table.contains)
-        let targets = deleting ? group.routes : group.routes.filter { !table.contains($0) }
+        let plan = planGroupAction(group: group, table: table)
+        let deleting = plan.deleting
+        let targets = plan.targets
         guard !targets.isEmpty else {
             rebuildMenu(statusItem.menu!)
             return
@@ -661,7 +692,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 func printGroups(_ groups: [RouteConfig.Group], table: RouteTable) {
     for group in groups {
-        print("[\(group.name)]")
+        let existing = group.routes.filter { table.contains($0) }.count
+        print("[\(group.name)] \(existing)/\(group.routes.count)")
         for entry in group.routes {
             print("  \(table.contains(entry) ? "✓" : "✗") \(entry.title)")
         }
@@ -721,14 +753,24 @@ if let idx = arguments.firstIndex(of: "--autostart"), arguments.count >= idx + 2
 }
 
 // `RouteSwitch --exec <组名> apply|remove` —— 走与菜单完全相同的提权执行链
+// `RouteSwitch --exec <组名> apply|remove|toggle` —— 走与菜单完全相同的提权执行链
+//   apply = 收敛到 on（补齐缺失）；remove = 收敛到 off（清退现存）；
+//   toggle = 与菜单点击完全一致的三态语义（见 planGroupAction）
 if let idx = arguments.firstIndex(of: "--exec"), arguments.count >= idx + 3,
-   ["apply", "remove"].contains(arguments[idx + 2]) {
+   ["apply", "remove", "toggle"].contains(arguments[idx + 2]) {
     let group = RouteConfig.load().groups.first(where: { $0.name == arguments[idx + 1] })
     guard let group = group else { cliFail("配置中不存在组 '\(arguments[idx + 1])'") }
-    let deleting = arguments[idx + 2] == "remove"
     let table = RouteTable.current()
-    let targets = deleting ? group.routes.filter { table.contains($0) }
-                           : group.routes.filter { !table.contains($0) }
+    let plan: (deleting: Bool, targets: [RouteEntry])
+    switch arguments[idx + 2] {
+    case "apply":
+        plan = (false, group.routes.filter { !table.contains($0) })
+    case "remove":
+        plan = (true, group.routes.filter { table.contains($0) })
+    default:
+        plan = planGroupAction(group: group, table: table)
+    }
+    let (deleting, targets) = plan
     guard !targets.isEmpty else {
         print("nothing to do")
         exit(0)

@@ -39,12 +39,19 @@ lab:
 - 校验：dest 必须是合法 CIDR、via/gateway 必须是合法 IPv4；未知字段/组名重复/空组/
   Tab 缩进都会报错。
 
-### 交互逻辑（每组）
+### 交互逻辑（每组，三态）
 
-- **打开菜单时**：`netstat -rn -f inet` 检查路由表；组内全部路由存在 → 项前 ✓
-  （悬停 tooltip 看逐条 ✓/✗）。
-- **点击时**：全部存在 → 删除全部；否则（部分/全部缺失）→ 补齐缺失项；
-  执行后核验路由表，未生效/未删除干净时弹窗；授权框取消则静默返回。
+| 组状态 | 菜单显示 | 点击行为 |
+| --- | --- | --- |
+| 全部存在 | `✓` | 删除全部 |
+| **部分存在** | `◐`（tooltip 显示 n/N） | **仅清退已存在的**（收敛回干净 off 态） |
+| 一条都没有 | 无标记 | 添加全部 |
+
+- 菜单每次弹出时 `netstat -rn -f inet` 刷新状态；tooltip 展示逐条 ✓/✗ 与点击动作提示。
+- "部分存在"点击选择**清退**而非"补齐"：补齐依赖当时的网络环境（网关可达），环境变化时
+  补齐必败；清退是必然可执行的收敛方向，保证任何残留路由都有退出路径（不会卡死）。
+  想恢复 on 态，清退后再点一次即可（两击：◐ → off → on）。
+- 执行后核验路由表，未生效/未删除干净时弹窗；授权框取消则静默返回。
 
 ## 权限说明
 
@@ -115,7 +122,7 @@ build.sh                         # 构建 .app bundle
 .build/release/RouteSwitch --config-check                 # 校验配置（带行号错误）
 .build/release/RouteSwitch --config-path                  # 打印配置文件路径
 .build/release/RouteSwitch --check 10.0.0.0/24 1.2.3.4    # 检查任意一条路由
-.build/release/RouteSwitch --exec <组名> apply|remove     # 走与菜单完全相同的提权执行链
+.build/release/RouteSwitch --exec <组名> apply|remove|toggle   # 走与菜单完全相同的提权执行链
 .build/release/RouteSwitch --autostart-status             # 自启状态 ✓/✗
 .build/release/RouteSwitch --autostart on|off             # 切换自启
 ROUTE_SWITCH_CONFIG=~/configs/other.yaml <上述任意命令>   # 指定其它配置文件
